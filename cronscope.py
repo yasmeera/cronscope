@@ -503,7 +503,7 @@ def parse(expression: str) -> CronExpression:
     if len(text) > MAX_EXPRESSION_LENGTH:
         raise CronError(f"expression is longer than "
                         f"{MAX_EXPRESSION_LENGTH} characters")
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+    if any((ord(ch) < 32 and ch != "\t") or ord(ch) == 127 for ch in text):
         raise CronError("expression contains control characters")
     alias = None
     if text.startswith("@"):
