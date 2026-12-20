@@ -42,6 +42,7 @@ Semantics:
 from __future__ import annotations
 
 import argparse
+import bisect
 import calendar
 import json
 import re
@@ -238,8 +239,8 @@ class DayOfWeek:
 
 _DOM_LAST = re.compile(r"^L(?:-([0-9]+))?$", re.IGNORECASE)
 _DOM_NEAREST = re.compile(r"^([0-9]+)W$", re.IGNORECASE)
-_DOW_LAST = re.compile(r"^([A-Za-z]{3}|[0-9])L$", re.IGNORECASE)
-_DOW_NTH = re.compile(r"^([A-Za-z]{3}|[0-9])#([0-9]+)$")
+_DOW_LAST = re.compile(r"^([A-Za-z]{3}|[0-9]{1,2})L$", re.IGNORECASE)
+_DOW_NTH = re.compile(r"^([A-Za-z]{3}|[0-9]{1,2})#([0-9]+)$")
 
 
 def _parse_dom(raw: str) -> DayOfMonth:
@@ -330,16 +331,28 @@ class CronExpression:
     def matches(self, moment: datetime) -> bool:
         """True if the wall-clock fields of an aware datetime match."""
         _require_aware(moment, "moment")
-        return (moment.minute in self.minutes
+        if not (moment.minute in self.minutes
                 and moment.hour in self.hours
                 and moment.second == 0
-                and self.matches_date(moment.date()))
+                and moment.microsecond == 0
+                and self.matches_date(moment.date())):
+            return False
+        # A wall time inside a DST gap never occurs, so it cannot match
+        # even though its fields look right.
+        round_trip = moment.astimezone(timezone.utc).astimezone(moment.tzinfo)
+        return (round_trip.replace(tzinfo=None) == moment.replace(tzinfo=None)
+                and round_trip.utcoffset() == moment.utcoffset())
 
     # -- occurrences ------------------------------------------------------
     def _times(self) -> list[tuple[int, int]]:
-        return sorted((h, m) for h in self.hours for m in self.minutes)
+        cached = self.__dict__.get("_times_cache")
+        if cached is None:
+            cached = sorted((h, m) for h in self.hours for m in self.minutes)
+            object.__setattr__(self, "_times_cache", cached)
+        return cached
 
-    def _candidates_on(self, day: date, tz) -> list[datetime]:
+    def _candidates_on(self, day: date, tz, lo_minute: int = 0,
+                       hi_minute: int = 1439) -> list[datetime]:
         """Real instants on a local date, in instant order.
 
         Nonexistent wall times (DST gap) produce nothing; ambiguous wall
@@ -347,9 +360,16 @@ class CronExpression:
         """
         found = []
         for hour, minute in self._times():
-            for fold in (0, 1):
-                candidate = datetime(day.year, day.month, day.day,
-                                     hour, minute, tzinfo=tz, fold=fold)
+            if not lo_minute <= hour * 60 + minute <= hi_minute:
+                continue
+            first = datetime(day.year, day.month, day.day,
+                             hour, minute, tzinfo=tz, fold=0)
+            second = datetime(day.year, day.month, day.day,
+                              hour, minute, tzinfo=tz, fold=1)
+            if first.utcoffset() == second.utcoffset():
+                found.append(first)  # unambiguous, definitely exists
+                continue
+            for candidate in (first, second):
                 round_trip = candidate.astimezone(timezone.utc).astimezone(tz)
                 if (round_trip.hour, round_trip.minute) != (hour, minute):
                     continue  # wall time never happens on this date
@@ -361,16 +381,57 @@ class CronExpression:
         unique = {c.astimezone(timezone.utc): c for c in found}
         return [unique[key] for key in sorted(unique)]
 
+    @staticmethod
+    def _offset_spread_minutes(day: date, tz) -> int:
+        """Largest UTC-offset change during a local date, in minutes.
+
+        Bounds how far a wall time's instant can drift from its wall
+        position, which lets the search window below stay exact even on
+        DST transition days.
+        """
+        offsets = set()
+        for hour in (0, 6, 12, 18, 23):
+            for fold in (0, 1):
+                probe = datetime(day.year, day.month, day.day, hour, 59,
+                                 tzinfo=tz, fold=fold)
+                offsets.add(probe.utcoffset())
+        spread = max(offsets) - min(offsets)
+        return int(spread.total_seconds() // 60) + 1
+
     def next_after(self, after: datetime, tz=None) -> datetime:
         """First occurrence strictly after `after`, in `tz` if given."""
         _require_aware(after, "after")
-        zone = tz if tz is not None else after.tzinfo
-        start = after.astimezone(zone).date()
+        zone = _require_zone(tz) if tz is not None else after.tzinfo
+        local_after = after.astimezone(zone)
+        start = local_after.date()
         for offset in range(SEARCH_HORIZON_DAYS + 1):
-            day = start + timedelta(days=offset)
+            try:
+                day = start + timedelta(days=offset)
+            except OverflowError:
+                break
             if not self.matches_date(day):
                 continue
-            for candidate in self._candidates_on(day, zone):
+            if offset == 0:
+                margin = self._offset_spread_minutes(day, zone)
+                wall = local_after.hour * 60 + local_after.minute
+                minutes = [h * 60 + m for h, m in self._times()]
+                idx = bisect.bisect_right(minutes, wall)
+                nxt = minutes[idx] if idx < len(minutes) else 1439
+                candidates = self._candidates_on(
+                    day, zone, lo_minute=wall - margin,
+                    hi_minute=nxt + margin)
+                if not any(c.astimezone(timezone.utc)
+                           > after.astimezone(timezone.utc)
+                           for c in candidates):
+                    candidates = self._candidates_on(day, zone)
+            else:
+                margin = self._offset_spread_minutes(day, zone)
+                first = self._times()[0]
+                hi = first[0] * 60 + first[1] + margin
+                candidates = self._candidates_on(day, zone, hi_minute=hi)
+                if not candidates:
+                    candidates = self._candidates_on(day, zone)
+            for candidate in candidates:
                 # Compare instants in UTC: comparing two datetimes that
                 # share one tzinfo object ignores fold, which would drop
                 # the second firing of an ambiguous wall time.
@@ -383,13 +444,37 @@ class CronExpression:
     def previous_before(self, before: datetime, tz=None) -> datetime:
         """Last occurrence strictly before `before`, in `tz` if given."""
         _require_aware(before, "before")
-        zone = tz if tz is not None else before.tzinfo
-        start = before.astimezone(zone).date()
+        zone = _require_zone(tz) if tz is not None else before.tzinfo
+        local_before = before.astimezone(zone)
+        start = local_before.date()
         for offset in range(SEARCH_HORIZON_DAYS + 1):
-            day = start - timedelta(days=offset)
+            try:
+                day = start - timedelta(days=offset)
+            except OverflowError:
+                break
             if not self.matches_date(day):
                 continue
-            for candidate in reversed(self._candidates_on(day, zone)):
+            if offset == 0:
+                margin = self._offset_spread_minutes(day, zone)
+                wall = local_before.hour * 60 + local_before.minute
+                minutes = [h * 60 + m for h, m in self._times()]
+                idx = bisect.bisect_left(minutes, wall)
+                prv = minutes[idx - 1] if idx > 0 else 0
+                candidates = self._candidates_on(
+                    day, zone, lo_minute=prv - margin,
+                    hi_minute=wall + margin)
+                if not any(c.astimezone(timezone.utc)
+                           < before.astimezone(timezone.utc)
+                           for c in candidates):
+                    candidates = self._candidates_on(day, zone)
+            else:
+                margin = self._offset_spread_minutes(day, zone)
+                last = self._times()[-1]
+                lo = last[0] * 60 + last[1] - margin
+                candidates = self._candidates_on(day, zone, lo_minute=lo)
+                if not candidates:
+                    candidates = self._candidates_on(day, zone)
+            for candidate in reversed(candidates):
                 if candidate.astimezone(timezone.utc) < before.astimezone(timezone.utc):
                     return candidate
         raise NoOccurrenceError(
@@ -437,6 +522,14 @@ def _require_aware(moment, name: str) -> None:
         raise CronError(
             f"{name} must be timezone-aware; a naive datetime has no "
             "unambiguous instant to schedule from")
+
+
+def _require_zone(tz):
+    from datetime import tzinfo as _tzinfo
+    if not isinstance(tz, _tzinfo):
+        raise CronError(f"tz must be a tzinfo such as ZoneInfo('Asia/Makassar'), "
+                        f"got {tz!r}")
+    return tz
 
 
 def _require_count(count) -> None:
@@ -505,6 +598,9 @@ def parse(expression: str) -> CronExpression:
                         f"{MAX_EXPRESSION_LENGTH} characters")
     if any((ord(ch) < 32 and ch != "\t") or ord(ch) == 127 for ch in text):
         raise CronError("expression contains control characters")
+    if not text.isascii():
+        raise CronError("expression must be plain ASCII; non-ASCII digits "
+                        "and whitespace are not accepted")
     alias = None
     if text.startswith("@"):
         key = text.lower()
@@ -550,7 +646,23 @@ def _parse_instant(text: str, zone) -> datetime:
         if zone is None:
             raise CronError("--from has no UTC offset; add one "
                             "(2026-12-20T09:00:00+08:00) or pass --tz")
-        moment = moment.replace(tzinfo=zone)
+        folds = [moment.replace(tzinfo=zone, fold=fold) for fold in (0, 1)]
+        valid = []
+        for candidate in folds:
+            round_trip = candidate.astimezone(timezone.utc).astimezone(zone)
+            if (round_trip.replace(tzinfo=None) == moment
+                    and round_trip.utcoffset() == candidate.utcoffset()):
+                valid.append(candidate)
+        if not valid:
+            raise CronError(
+                f"--from {text!r} never happens in {zone} "
+                "(daylight-saving gap); give an explicit UTC offset")
+        if len(valid) == 2 and valid[0].utcoffset() != valid[1].utcoffset():
+            raise CronError(
+                f"--from {text!r} happens twice in {zone} "
+                "(daylight-saving overlap); give an explicit UTC offset "
+                "to say which one you mean")
+        moment = valid[0]
     return moment
 
 
@@ -620,4 +732,11 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        # Downstream closed the pipe (e.g. `| head -1`): exit quietly.
+        import os
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        sys.exit(141)

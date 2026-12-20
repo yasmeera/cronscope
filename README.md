@@ -60,7 +60,7 @@ One command, from the repository root:
 python3 -m unittest discover -s tests -v
 ```
 
-53 tests, organised by claim: parsing, hostile input, calendar edge
+60 tests, organised by claim: parsing, hostile input, calendar edge
 cases, DST behaviour, impossible schedules, the CLI contract, and a
 brute-force cross-check that compares the fast day-iterating engine
 against a naive minute-by-minute scan over 300 seeded random

@@ -428,3 +428,55 @@ class CliTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RegressionTests(unittest.TestCase):
+    """Bugs found by hostile review, pinned so they stay fixed."""
+
+    def test_naive_from_in_dst_gap_rejected(self):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cronscope.main(
+                ["15 3 * * *", "--from", "2026-03-08T02:30:00",
+                 "--tz", "America/New_York", "--count", "1"])
+        self.assertEqual(code, 2)
+        self.assertIn("never happens", err.getvalue())
+
+    def test_naive_from_in_dst_overlap_rejected(self):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cronscope.main(
+                ["15 3 * * *", "--from", "2026-11-01T01:30:00",
+                 "--tz", "America/New_York", "--count", "1"])
+        self.assertEqual(code, 2)
+        self.assertIn("happens twice", err.getvalue())
+
+    def test_datetime_bounds_raise_no_occurrence_not_overflow(self):
+        expr = parse("0 0 * * *")
+        with self.assertRaises(NoOccurrenceError):
+            expr.next_after(datetime(9999, 12, 31, 23, 59, tzinfo=UTC))
+        with self.assertRaises(NoOccurrenceError):
+            expr.previous_before(datetime(1, 1, 1, 0, 0, tzinfo=UTC))
+
+    def test_matches_rejects_gap_wall_time_and_microseconds(self):
+        self.assertFalse(parse("30 2 * * *").matches(
+            datetime(2026, 3, 8, 2, 30, tzinfo=NEW_YORK)))
+        self.assertFalse(parse("0 9 * * *").matches(
+            datetime(2026, 1, 1, 9, 0, 0, 500000, tzinfo=UTC)))
+
+    def test_leading_zeros_consistent_in_specials(self):
+        self.assertEqual(parse("0 0 * * 07L").day_of_week.specials,
+                         (("last", 0),))
+        self.assertEqual(parse("0 0 * * 05#3").day_of_week.specials,
+                         (("nth", 5, 3),))
+
+    def test_non_ascii_whitespace_rejected(self):
+        with self.assertRaises(CronError):
+            parse("0 0 * * *")   # non-breaking space
+        with self.assertRaises(CronError):
+            parse("0　0 * * *")   # ideographic space
+
+    def test_tz_argument_type_checked(self):
+        with self.assertRaises(CronError):
+            parse("* * * * *").next_after(
+                dt("2026-01-01T00:00:00Z"), tz="America/New_York")
