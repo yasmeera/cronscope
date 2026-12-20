@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CronScope — strict cron, computed correctly</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 46rem;
+         padding: 0 1rem; line-height: 1.55; color: #1a1a2e; background: #fafafa; }
+  h1 { margin-bottom: .2rem; }
+  .lane { color: #555; margin-top: 0; }
+  pre { background: #14142b; color: #e8e8f0; padding: 1rem; border-radius: .5rem;
+        overflow-x: auto; font-size: .88rem; }
+  code { font-family: ui-monospace, monospace; }
+  li { margin: .35rem 0; }
+</style>
+</head>
+<body>
+<h1>CronScope</h1>
+<p class="lane">Precision lane · Code Olympics Winter Championship 2026</p>
+<p>A strict cron expression parser and occurrence calculator. Cron looks
+trivial and is not: dialects disagree about day-of-month / day-of-week
+combination, DST makes some local times not exist and others happen
+twice, and impossible dates like 30 February make naive implementations
+loop forever. CronScope never guesses — malformed or ambiguous input
+fails loudly, naming the field and token.</p>
+
+<h2>See it run</h2>
+<pre>$ python3 cronscope.py "*/15 9-17 * * MON-FRI" \
+    --from 2026-12-20T09:00:00+08:00 --tz Asia/Makassar --count 3 --explain
+Minutes: 0, 15, 30, 45
+Hours: 9-17
+Day of month: every value
+Months: every value
+Day of week: Monday-Friday
+
+2026-12-21T09:00:00+08:00
+2026-12-21T09:15:00+08:00
+2026-12-21T09:30:00+08:00</pre>
+
+<p>Fall-back overlap in Berlin: 02:30 on 25 October 2026 happens twice,
+and CronScope fires at both instants.</p>
+<pre>$ python3 cronscope.py "30 2 * * *" --from 2026-10-24T00:00:00+02:00 \
+    --tz Europe/Berlin --count 4
+2026-10-24T02:30:00+02:00
+2026-10-25T02:30:00+02:00
+2026-10-25T02:30:00+01:00
+2026-10-26T02:30:00+01:00</pre>
+
+<p>Impossible dates fail with an explanation instead of hanging:</p>
+<pre>$ python3 cronscope.py "0 0 30 2 *" --from 2026-01-01T00:00:00Z
+error: '0 0 30 2 *' has no occurrence within 8 years after
+2026-01-01T00:00:00+00:00 (impossible date such as 30 February?)</pre>
+
+<h2>Edge cases covered by the test suite</h2>
+<ul>
+  <li>53 tests, one command: <code>python3 -m unittest discover -s tests -v</code></li>
+  <li>Hostile input: step 0, reversed ranges, empty list items, non-ASCII
+      digits, 6-field expressions, ambiguous bare <code>L</code></li>
+  <li><code>L</code>, <code>L-3</code>, <code>LW</code>, <code>15W</code>,
+      <code>FRIL</code>, <code>FRI#3</code>, leap day, short months</li>
+  <li>Vixie day-of-month/day-of-week OR semantics, stated and tested</li>
+  <li>DST gaps skipped, DST overlaps fired twice, in Berlin and New York</li>
+  <li>Brute-force cross-check: the fast engine vs a naive minute scan
+      over 300 seeded random expressions</li>
+</ul>
+<p>Pure Python standard library, one file, no dependencies.
+Source and full README in the repository.</p>
+</body>
+</html>
